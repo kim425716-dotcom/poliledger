@@ -21,6 +21,7 @@ import { BudgetManager } from "@/components/budgets/BudgetManager";
 import { SecurityCenterView } from "@/components/security/SecurityCenterView";
 import { SessionLockModal } from "@/components/security/SessionLockModal";
 import { TwoFactorModal } from "@/components/security/TwoFactorModal";
+import { TwoFactorChallengeModal } from "@/components/security/TwoFactorChallengeModal";
 import { SecurityViolationModal } from "@/components/security/SecurityViolationModal";
 import { CampaignsOverviewView } from "@/components/campaigns/CampaignsOverviewView";
 import { CampaignFormModal } from "@/components/campaigns/CampaignFormModal";
@@ -82,6 +83,7 @@ export default function Home() {
       <EventFormModal />
       <SessionLockModal />
       <TwoFactorModal />
+      <TwoFactorChallengeModal />
       <SecurityViolationModal />
     </div>
   );

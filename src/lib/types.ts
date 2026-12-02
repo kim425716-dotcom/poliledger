@@ -176,6 +176,7 @@ export interface SecuritySettings {
   largeExpenseThreshold: number;
   piiMaskingEnabled: boolean;
   tamperProtectionActive: boolean;
+  totpSecret?: string;
 }
 
 export interface AuditLogEntry {
@@ -190,6 +191,7 @@ export interface AuditLogEntry {
   details: string;
   ipAddress: string;
   hash: string;
+  previousHash?: string;
   status: "VERIFIED" | "ALERT" | "REJECTED" | "LOGGED";
 }
 
@@ -198,6 +200,10 @@ export interface LedgerIntegrityReport {
   totalRecordsChecked: number;
   validRecordsCount: number;
   tamperedRecords: string[];
+  auditEntriesChecked?: number;
+  validAuditEntriesCount?: number;
+  brokenAuditEntries?: string[];
+  auditChainValid?: boolean;
   lastScannedAt: string;
   merkleRoot: string;
 }

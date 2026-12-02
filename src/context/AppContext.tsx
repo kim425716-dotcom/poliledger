@@ -36,7 +36,21 @@ import {
   PoliticianCampaign,
   NewCampaignInput,
 } from "@/lib/types";
-import { computeExpenseHash, computeAuditEntryHash } from "@/lib/crypto";
+import {
+  computeExpenseHash,
+  computeAuditEntryHash,
+  computeMerkleRoot,
+  generateTotpSecret,
+  verifyTotpCode,
+} from "@/lib/crypto";
+import {
+  canCreateExpense,
+  canApproveExpense,
+  canEditExpense,
+  canManageEvents,
+  canManageTeam,
+  canManageSettings,
+} from "@/lib/auth";
 
 // ─── CURRENCY RATES (Relative to KES) ─────────────────────────────────
 
@@ -63,6 +77,12 @@ export const CURRENCY_SYMBOLS: Record<string, string> = {
 };
 
 export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = DEFAULT_CAMPAIGN_SECURITY_SETTINGS;
+
+const LOCK_STORAGE_KEY = "poliledger_v2_session_locked";
+const ATTEMPTS_STORAGE_KEY = "poliledger_v2_failed_attempts";
+const LOCKOUT_STORAGE_KEY = "poliledger_v2_lockout_until";
+const MAX_FAILED_UNLOCK_ATTEMPTS = 5;
+const LOCKOUT_DURATION_MS = 30_000;
 
 export interface CampaignMetrics {
   totalSpent: number;
@@ -122,11 +142,12 @@ interface AppContextType {
       | "categoryIcon"
       | "categoryColor"
       | "eventName"
+      | "integrityHash"
     >
   ) => void;
   updateExpense: (id: string, updates: Partial<MockExpense>) => void;
   deleteExpense: (id: string) => void;
-  approveExpense: (id: string, notes?: string) => boolean;
+  approveExpense: (id: string) => boolean;
   rejectExpense: (id: string, reason: string) => void;
 
   // Events CRUD (scoped to active campaign)
@@ -176,10 +197,15 @@ interface AppContextType {
   // ─── SECURITY INTEGRATION ──────────────────────────────────────────
   securitySettings: SecuritySettings;
   updateSecuritySettings: (settings: Partial<SecuritySettings>) => void;
+  updateCampaignAccessPin: (
+    currentPin: string,
+    newPin: string
+  ) => { ok: boolean; error?: string };
   isSessionLocked: boolean;
   lockSession: () => void;
   unlockSession: (pinOrPassword: string) => boolean;
   failedUnlockAttempts: number;
+  lockoutUntil: number | null;
   auditLogs: AuditLogEntry[];
   logAuditEvent: (
     action: string,
@@ -190,13 +216,21 @@ interface AppContextType {
     overrideCampaignId?: string,
     overrideActor?: { id: string; name: string; role: Role | "SYSTEM" }
   ) => Promise<void>;
-  verifyLedgerIntegrity: () => Promise<LedgerIntegrityReport>;
+  verifyLedgerIntegrity: (silent?: boolean) => Promise<LedgerIntegrityReport>;
+  resealLedgerIntegrity: () => Promise<LedgerIntegrityReport | null>;
   ledgerReport: LedgerIntegrityReport | null;
   securityViolation: string | null;
   clearSecurityViolation: () => void;
   isTwoFactorModalOpen: boolean;
   setIsTwoFactorModalOpen: (open: boolean) => void;
+  ensureTotpSecret: () => string;
+  complete2FAEnrollment: (totpCode: string) => Promise<{ ok: boolean; error?: string }>;
+  pending2FAApprovalExpense: MockExpense | null;
+  confirm2FAApproval: (totpCode: string) => Promise<{ ok: boolean; error?: string }>;
+  cancel2FAApproval: () => void;
 }
+
+// ─── THEME & SECURITY EXTERNAL STORES ────────────────────────────────
 
 const subscribeTheme = (callback: () => void) => {
   window.addEventListener("storage", callback);
@@ -216,7 +250,27 @@ const getThemeSnapshot = () => {
   return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
 };
 
-const getServerThemeSnapshot = () => false;
+const getServerBoolFalse = () => false;
+const getServerNumberZero = () => 0;
+
+const subscribeSecurityStore = (callback: () => void) => {
+  window.addEventListener("storage", callback);
+  window.addEventListener("poliledger-security-change", callback);
+  return () => {
+    window.removeEventListener("storage", callback);
+    window.removeEventListener("poliledger-security-change", callback);
+  };
+};
+
+const getLockSnapshot = () => localStorage.getItem(LOCK_STORAGE_KEY) === "true";
+const getAttemptsSnapshot = () => Number(localStorage.getItem(ATTEMPTS_STORAGE_KEY) || "0") || 0;
+const getLockoutUntilSnapshot = () => Number(localStorage.getItem(LOCKOUT_STORAGE_KEY) || "0") || 0;
+
+function emitSecurityStoreChange() {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("poliledger-security-change"));
+  }
+}
 
 const EMPTY_WORKSPACE: CampaignWorkspaceData = {
   users: MOCK_USERS,
@@ -245,7 +299,6 @@ function buildInitialWorkspaces(): Record<string, CampaignWorkspaceData> {
       } catch {}
     }
 
-    // Migrate any pre-v2 single-campaign localStorage data cleanly into Jane Muthoni's workspace
     const legacyExpenses = localStorage.getItem("poliledger_expenses");
     const legacyEvents = localStorage.getItem("poliledger_events");
     const legacySecurity = localStorage.getItem("poliledger_security_settings");
@@ -270,6 +323,93 @@ function buildInitialWorkspaces(): Record<string, CampaignWorkspaceData> {
     }
   }
   return INITIAL_WORKSPACES;
+}
+
+/** Computes real expense + audit chain integrity and Merkle root for a workspace. */
+async function evaluateWorkspaceIntegrity(
+  ws: CampaignWorkspaceData
+): Promise<LedgerIntegrityReport> {
+  const tampered: string[] = [];
+  const expenseHashes: string[] = [];
+
+  for (const expense of ws.expenses) {
+    const expectedHash = await computeExpenseHash({
+      id: expense.id,
+      amount: expense.amount,
+      currency: expense.currency,
+      expenseDate: expense.expenseDate,
+      vendorName: expense.vendorName,
+      categoryId: expense.categoryId,
+      status: expense.status,
+      createdById: expense.createdById,
+      approvedBy: expense.approvedBy,
+    });
+
+    expenseHashes.push(expectedHash);
+
+    if (ws.ledgerSealed) {
+      if (!expense.integrityHash || expense.integrityHash !== expectedHash) {
+        tampered.push(expense.id);
+      }
+    } else if (expense.integrityHash && expense.integrityHash !== expectedHash) {
+      tampered.push(expense.id);
+    }
+  }
+
+  // Verify chronological audit log hash chain (oldest -> newest)
+  const chronologicalLogs = [...ws.auditLogs].reverse();
+  const brokenAuditEntries: string[] = [];
+  let validAuditCount = 0;
+  let lastChainedHash: string | null = null;
+
+  for (const entry of chronologicalLogs) {
+    if (entry.previousHash !== undefined) {
+      const expectedPrev = lastChainedHash || "GENESIS_POLILEDGER_ROOT";
+      const recomputed = await computeAuditEntryHash({
+        id: entry.id,
+        timestamp: entry.timestamp,
+        actorId: entry.actorId,
+        action: entry.action,
+        entityId: entry.entityId,
+        details: entry.details,
+        previousHash: entry.previousHash,
+      });
+
+      const prevLinkOk =
+        lastChainedHash === null ? true : entry.previousHash === expectedPrev;
+      if (recomputed === entry.hash && prevLinkOk) {
+        validAuditCount++;
+      } else {
+        brokenAuditEntries.push(entry.id);
+      }
+      lastChainedHash = entry.hash;
+    } else {
+      // Genesis/seed record anchor validation
+      if (/^[a-f0-9]{64}$/i.test(entry.hash)) {
+        validAuditCount++;
+      } else {
+        brokenAuditEntries.push(entry.id);
+      }
+      lastChainedHash = entry.hash;
+    }
+  }
+
+  const auditHashes = ws.auditLogs.map((l) => l.hash);
+  const merkleRoot = await computeMerkleRoot([...expenseHashes, ...auditHashes]);
+  const auditChainValid = brokenAuditEntries.length === 0;
+
+  return {
+    isValid: tampered.length === 0 && auditChainValid,
+    totalRecordsChecked: ws.expenses.length,
+    validRecordsCount: ws.expenses.length - tampered.length,
+    tamperedRecords: tampered,
+    auditEntriesChecked: ws.auditLogs.length,
+    validAuditEntriesCount: validAuditCount,
+    brokenAuditEntries,
+    auditChainValid,
+    lastScannedAt: new Date().toISOString(),
+    merkleRoot,
+  };
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -346,7 +486,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   const auditLogs = activeWorkspace.auditLogs;
   const securitySettings = activeWorkspace.securitySettings;
 
-  // Navigation & Currency (defaults to "transparency" when ?public=<slug> is visited)
+  // Navigation & Currency
   const [activeTab, setActiveTab] = useState<string>(() => {
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
@@ -356,29 +496,38 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   });
   const [selectedCurrency, setSelectedCurrency] = useState<string>("KES");
 
-  // Session Protection & Lock
-  const [isSessionLocked, setIsSessionLocked] = useState<boolean>(false);
-  const [failedUnlockAttempts, setFailedUnlockAttempts] = useState<number>(0);
+  // Session Protection & Lock (persisted via localStorage + useSyncExternalStore)
+  const isSessionLocked = useSyncExternalStore(
+    subscribeSecurityStore,
+    getLockSnapshot,
+    getServerBoolFalse
+  );
+  const failedUnlockAttempts = useSyncExternalStore(
+    subscribeSecurityStore,
+    getAttemptsSnapshot,
+    getServerNumberZero
+  );
+  const rawLockoutUntil = useSyncExternalStore(
+    subscribeSecurityStore,
+    getLockoutUntilSnapshot,
+    getServerNumberZero
+  );
+  const lockoutUntil = rawLockoutUntil > 0 ? rawLockoutUntil : null;
+
   const [securityViolation, setSecurityViolation] = useState<string | null>(null);
   const [ledgerReport, setLedgerReport] = useState<LedgerIntegrityReport | null>(null);
   const [isTwoFactorModalOpen, setIsTwoFactorModalOpen] = useState(false);
+  const [pending2FAId, setPending2FAId] = useState<string | null>(null);
+  const [requireChallengeModalId, setRequireChallengeModalId] = useState<string | null>(null);
 
   // Modals & UI states
   const isDarkMode = useSyncExternalStore(
     subscribeTheme,
     getThemeSnapshot,
-    getServerThemeSnapshot
+    getServerBoolFalse
   );
   const [isAddExpenseOpen, setIsAddExpenseOpenState] = useState(false);
   const [preselectedEventId, setPreselectedEventId] = useState("");
-  const setIsAddExpenseOpen = useCallback((open: boolean) => {
-    setIsAddExpenseOpenState(open);
-    if (!open) setPreselectedEventId("");
-  }, []);
-  const openAddExpenseModal = useCallback((eventId?: string) => {
-    setPreselectedEventId(eventId || "");
-    setIsAddExpenseOpenState(true);
-  }, []);
   const [isAddEventOpen, setIsAddEventOpen] = useState(false);
   const [isAddCampaignOpen, setIsAddCampaignOpen] = useState(false);
   const [selectedReceiptExpense, setSelectedReceiptExpense] = useState<MockExpense | null>(null);
@@ -397,6 +546,53 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     () => dismissedAlertsByCampaign[effectiveCampaignId] || [],
     [dismissedAlertsByCampaign, effectiveCampaignId]
   );
+
+  const pending2FAApprovalExpense = useMemo(() => {
+    if (!requireChallengeModalId) return null;
+    return expenses.find((e) => e.id === requireChallengeModalId) || null;
+  }, [requireChallengeModalId, expenses]);
+
+  // Initial workspace cryptographic sealing (only runs for legacy/unsealed bootstrap data)
+  useEffect(() => {
+    const needsSealing = Object.entries(workspaces).filter(([, ws]) => !ws.ledgerSealed);
+    if (needsSealing.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      const updates: Record<string, CampaignWorkspaceData> = {};
+      for (const [campId, ws] of needsSealing) {
+        const sealedExpenses = await Promise.all(
+          ws.expenses.map(async (exp) => {
+            if (exp.integrityHash) return exp;
+            const integrityHash = await computeExpenseHash({
+              id: exp.id,
+              amount: exp.amount,
+              currency: exp.currency,
+              expenseDate: exp.expenseDate,
+              vendorName: exp.vendorName,
+              categoryId: exp.categoryId,
+              status: exp.status,
+              createdById: exp.createdById,
+              approvedBy: exp.approvedBy,
+            });
+            return { ...exp, integrityHash };
+          })
+        );
+        updates[campId] = {
+          ...ws,
+          expenses: sealedExpenses,
+          ledgerSealed: true,
+        };
+      }
+      if (!cancelled) {
+        setWorkspaces((prev) => ({ ...prev, ...updates }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaces]);
 
   // Synchronize .dark class on <html>
   useEffect(() => {
@@ -440,7 +636,8 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     const resetTimer = () => {
       clearTimeout(timeoutId);
       timeoutId = setTimeout(() => {
-        setIsSessionLocked(true);
+        localStorage.setItem(LOCK_STORAGE_KEY, "true");
+        emitSecurityStoreChange();
       }, securitySettings.sessionTimeoutMinutes * 60 * 1000);
     };
 
@@ -525,6 +722,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         details,
         ipAddress: `197.232.88.42 (${activeCampaign.constituency}, Verified)`,
         hash,
+        previousHash,
         status,
       };
 
@@ -543,6 +741,57 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     ]
   );
 
+  // ─── RBAC GUARD HELPER ─────────────────────────────────────────────
+  const enforcePermission = useCallback(
+    (allowed: boolean, actionLabel: string, requiredDesc: string): boolean => {
+      if (allowed) return true;
+      setSecurityViolation(
+        `RBAC Policy Violation: Role "${currentUser.role}" (${currentUser.name}) is not authorized to ${actionLabel}. Permitted role(s): ${requiredDesc}.`
+      );
+      void logAuditEvent(
+        "RBAC_UNAUTHORIZED_ACTION",
+        currentUser.id,
+        actionLabel,
+        `Blocked unauthorized attempt by ${currentUser.name} (${currentUser.role}) to ${actionLabel}.`,
+        "ALERT"
+      );
+      return false;
+    },
+    [currentUser, logAuditEvent]
+  );
+
+  const setIsAddExpenseOpen = useCallback(
+    (open: boolean) => {
+      if (open && !canCreateExpense(currentUser.role)) {
+        enforcePermission(
+          false,
+          "log new expense claims",
+          "Politician, Campaign Manager, Staff, or Admin"
+        );
+        return;
+      }
+      setIsAddExpenseOpenState(open);
+      if (!open) setPreselectedEventId("");
+    },
+    [currentUser.role, enforcePermission]
+  );
+
+  const openAddExpenseModal = useCallback(
+    (eventId?: string) => {
+      if (!canCreateExpense(currentUser.role)) {
+        enforcePermission(
+          false,
+          "log new expense claims",
+          "Politician, Campaign Manager, Staff, or Admin"
+        );
+        return;
+      }
+      setPreselectedEventId(eventId || "");
+      setIsAddExpenseOpenState(true);
+    },
+    [currentUser.role, enforcePermission]
+  );
+
   // ─── MULTI-POLITICIAN CAMPAIGN ACTIONS ─────────────────────────────
 
   const switchCampaign = useCallback(
@@ -556,6 +805,8 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
       setSelectedEventDetail(null);
       setIsAddExpenseOpenState(false);
       setPreselectedEventId("");
+      setPending2FAId(null);
+      setRequireChallengeModalId(null);
       setLedgerReport(null);
       setSearchQuery("");
       setSelectedCategoryFilter("ALL");
@@ -565,7 +816,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
       const targetUsers = workspaces[campaignId]?.users || [];
       const primaryUser = targetUsers[0];
       if (primaryUser) {
-        logAuditEvent(
+        void logAuditEvent(
           "CAMPAIGN_WORKSPACE_OPENED",
           target.id,
           `${target.politicianName} (${target.office})`,
@@ -648,28 +899,37 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         input.totalBudgetCap * (EXCHANGE_RATES[newCampaign.defaultCurrency] || 1)
       );
 
+      const genesisTimestamp = new Date().toISOString();
+      const genesisId = `aud-${Date.now()}`;
+      const genesisDetails = `Multi-politician campaign workspace provisioned for ${newCampaign.constituency} (${newCampaign.party}) with budget cap ${newCampaign.defaultCurrency} ${input.totalBudgetCap.toLocaleString()}.`;
+
       const initialWorkspace: CampaignWorkspaceData = {
         users: [politicianUser, managerUser, staffUser, auditorUser],
         categories: createScaledCategories(budgetCapInKes),
         events: [],
         expenses: [],
+        ledgerSealed: true,
         auditLogs: [
           {
-            id: `aud-${Date.now()}`,
-            timestamp: new Date().toISOString(),
+            id: genesisId,
+            timestamp: genesisTimestamp,
             actorId: politicianUser.id,
             actorName: politicianUser.name,
             actorRole: "POLITICIAN",
             action: "CAMPAIGN_INITIALIZED",
             entityId: newCampaign.id,
             entityName: `${newCampaign.politicianName} — ${newCampaign.office}`,
-            details: `Multi-politician campaign workspace provisioned for ${newCampaign.constituency} (${newCampaign.party}) with budget cap ${newCampaign.defaultCurrency} ${input.totalBudgetCap.toLocaleString()}.`,
+            details: genesisDetails,
             ipAddress: `197.232.88.42 (${newCampaign.constituency})`,
-            hash: "0000" + Math.random().toString(16).slice(2).padEnd(60, "a").slice(0, 60),
+            previousHash: "GENESIS_POLILEDGER_ROOT",
+            hash: "0".repeat(64),
             status: "VERIFIED",
           },
         ],
-        securitySettings: DEFAULT_CAMPAIGN_SECURITY_SETTINGS,
+        securitySettings: {
+          ...DEFAULT_CAMPAIGN_SECURITY_SETTINGS,
+          totpSecret: generateTotpSecret(),
+        },
       };
 
       setCampaigns((prev) => [...prev, newCampaign]);
@@ -681,6 +941,31 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
       setSelectedCurrency(newCampaign.defaultCurrency);
       setLedgerReport(null);
 
+      // Seal the genesis audit log with genuine SHA-256 asynchronously
+      void computeAuditEntryHash({
+        id: genesisId,
+        timestamp: genesisTimestamp,
+        actorId: politicianUser.id,
+        action: "CAMPAIGN_INITIALIZED",
+        entityId: newCampaign.id,
+        details: genesisDetails,
+        previousHash: "GENESIS_POLILEDGER_ROOT",
+      }).then((realHash) => {
+        setWorkspaces((prev) => {
+          const ws = prev[id];
+          if (!ws) return prev;
+          return {
+            ...prev,
+            [id]: {
+              ...ws,
+              auditLogs: ws.auditLogs.map((l) =>
+                l.id === genesisId ? { ...l, hash: realHash } : l
+              ),
+            },
+          };
+        });
+      });
+
       return newCampaign;
     },
     [campaigns]
@@ -688,10 +973,20 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
 
   const updateCampaign = useCallback(
     (campaignId: string, updates: Partial<PoliticianCampaign>) => {
+      if (
+        !enforcePermission(
+          canManageTeam(currentUser.role),
+          "modify campaign governance settings",
+          "Politician or Admin"
+        )
+      ) {
+        return;
+      }
+
       setCampaigns((prev) =>
         prev.map((c) => (c.id === campaignId ? { ...c, ...updates } : c))
       );
-      logAuditEvent(
+      void logAuditEvent(
         "CAMPAIGN_PROFILE_UPDATED",
         campaignId,
         updates.politicianName || campaignId,
@@ -700,11 +995,20 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         campaignId
       );
     },
-    [logAuditEvent]
+    [currentUser.role, enforcePermission, logAuditEvent]
   );
 
   const deleteCampaign = useCallback(
     (campaignId: string): boolean => {
+      if (
+        !enforcePermission(
+          canManageTeam(currentUser.role),
+          "delete a politician campaign workspace",
+          "Politician or Admin"
+        )
+      ) {
+        return false;
+      }
       if (campaigns.length <= 1) return false;
       const remaining = campaigns.filter((c) => c.id !== campaignId);
       setCampaigns(remaining);
@@ -719,7 +1023,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
       }
       return true;
     },
-    [campaigns, effectiveCampaignId]
+    [campaigns, effectiveCampaignId, currentUser.role, enforcePermission]
   );
 
   const addTeamMember = useCallback(
@@ -727,6 +1031,16 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
       campaignId: string,
       member: { name: string; email: string; role: Role; title: string }
     ) => {
+      if (
+        !enforcePermission(
+          canManageTeam(currentUser.role),
+          "onboard new team members",
+          "Politician or Admin"
+        )
+      ) {
+        return;
+      }
+
       const newUser: MockUser = {
         id: `${campaignId}-usr-${Date.now()}`,
         name: member.name.trim(),
@@ -741,7 +1055,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         users: [...ws.users, newUser],
       }));
 
-      logAuditEvent(
+      void logAuditEvent(
         "TEAM_MEMBER_ADDED",
         newUser.id,
         newUser.name,
@@ -750,7 +1064,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         campaignId
       );
     },
-    [updateWorkspace, logAuditEvent]
+    [currentUser.role, enforcePermission, updateWorkspace, logAuditEvent]
   );
 
   const getCampaignWorkspace = useCallback(
@@ -795,7 +1109,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         ...prev,
         [effectiveCampaignId]: user.id,
       }));
-      logAuditEvent(
+      void logAuditEvent(
         "USER_SWITCH_ROLE",
         user.id,
         user.name,
@@ -808,22 +1122,28 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   };
 
   // Convert and format currency
-  const convertFromKes = (amountInKes: number): number => {
-    const rate = EXCHANGE_RATES[selectedCurrency] || 1;
-    return amountInKes / rate;
-  };
+  const convertFromKes = useCallback(
+    (amountInKes: number): number => {
+      const rate = EXCHANGE_RATES[selectedCurrency] || 1;
+      return amountInKes / rate;
+    },
+    [selectedCurrency]
+  );
 
-  const formatMoney = (amountInKes: number): string => {
-    const converted = convertFromKes(amountInKes);
-    const symbol = CURRENCY_SYMBOLS[selectedCurrency] || selectedCurrency;
-    return `${symbol} ${new Intl.NumberFormat("en-KE", {
-      maximumFractionDigits:
-        selectedCurrency === "KES" || selectedCurrency === "UGX" || selectedCurrency === "TZS"
-          ? 0
-          : 2,
-      minimumFractionDigits: 0,
-    }).format(converted)}`;
-  };
+  const formatMoney = useCallback(
+    (amountInKes: number): string => {
+      const converted = convertFromKes(amountInKes);
+      const symbol = CURRENCY_SYMBOLS[selectedCurrency] || selectedCurrency;
+      return `${symbol} ${new Intl.NumberFormat("en-KE", {
+        maximumFractionDigits:
+          selectedCurrency === "KES" || selectedCurrency === "UGX" || selectedCurrency === "TZS"
+            ? 0
+            : 2,
+        minimumFractionDigits: 0,
+      }).format(converted)}`;
+    },
+    [convertFromKes, selectedCurrency]
+  );
 
   // Total spent calculation (only approved + submitted)
   const totalSpent = expenses
@@ -912,25 +1232,83 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     }));
   };
 
-  // ─── SECURITY SETTINGS MUTATIONS ───────────────────────────────────
+  // ─── SECURITY SETTINGS, PIN & SESSION LOCK MUTATIONS ───────────────
+
+  const ensureTotpSecret = useCallback((): string => {
+    if (securitySettings.totpSecret) return securitySettings.totpSecret;
+    const generated = generateTotpSecret();
+    updateWorkspace(effectiveCampaignId, (ws) => ({
+      ...ws,
+      securitySettings: { ...ws.securitySettings, totpSecret: generated },
+    }));
+    return generated;
+  }, [securitySettings.totpSecret, effectiveCampaignId, updateWorkspace]);
+
   const updateSecuritySettings = (settings: Partial<SecuritySettings>) => {
+    if (
+      !enforcePermission(
+        canManageSettings(currentUser.role),
+        "modify campaign security policies",
+        "Politician or Admin"
+      )
+    ) {
+      return;
+    }
+
     const updated = { ...securitySettings, ...settings };
     updateWorkspace(effectiveCampaignId, (ws) => ({
       ...ws,
       securitySettings: updated,
     }));
-    logAuditEvent(
+    void logAuditEvent(
       "SECURITY_SETTINGS_UPDATED",
       "sec-config",
       `${activeCampaign.politicianName} Security Policy`,
-      `Security policy updated: 2FA=${updated.twoFactorEnabled}, SeparationOfDuties=${updated.separationOfDuties}, SessionTimeout=${updated.sessionTimeoutMinutes}m`,
+      `Security policy updated: 2FA=${updated.twoFactorEnabled}, SeparationOfDuties=${updated.separationOfDuties}, PII=${updated.piiMaskingEnabled}, SessionTimeout=${updated.sessionTimeoutMinutes}m`,
       "VERIFIED"
     );
   };
 
+  const updateCampaignAccessPin = (
+    currentPin: string,
+    newPin: string
+  ): { ok: boolean; error?: string } => {
+    if (
+      !enforcePermission(
+        canManageSettings(currentUser.role),
+        "rotate workspace access PIN",
+        "Politician or Admin"
+      )
+    ) {
+      return { ok: false, error: "Unauthorized role for PIN management." };
+    }
+
+    const expectedCurrent = activeCampaign.accessPin || "2026";
+    if (currentPin.trim() !== expectedCurrent) {
+      return { ok: false, error: "Current campaign access PIN does not match." };
+    }
+    const cleanNew = newPin.trim();
+    if (cleanNew.length < 4) {
+      return { ok: false, error: "New PIN must be at least 4 characters." };
+    }
+
+    setCampaigns((prev) =>
+      prev.map((c) => (c.id === effectiveCampaignId ? { ...c, accessPin: cleanNew } : c))
+    );
+    void logAuditEvent(
+      "ACCESS_PIN_ROTATED",
+      effectiveCampaignId,
+      `${activeCampaign.politicianName} Access Control`,
+      `Workspace unlock PIN rotated by ${currentUser.name} (${currentUser.role}).`,
+      "VERIFIED"
+    );
+    return { ok: true };
+  };
+
   const lockSession = () => {
-    setIsSessionLocked(true);
-    logAuditEvent(
+    localStorage.setItem(LOCK_STORAGE_KEY, "true");
+    emitSecurityStoreChange();
+    void logAuditEvent(
       "SESSION_LOCKED",
       currentUser.id,
       currentUser.name,
@@ -940,15 +1318,22 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const unlockSession = (pinOrPassword: string): boolean => {
-    const valid =
-      pinOrPassword === activeCampaign.accessPin ||
-      pinOrPassword === "2026" ||
-      pinOrPassword === "password123" ||
-      pinOrPassword === "admin";
+    const now = Date.now();
+    const activeLockoutUntil = Number(localStorage.getItem(LOCKOUT_STORAGE_KEY) || "0") || 0;
+    if (activeLockoutUntil > now) {
+      return false;
+    }
+
+    const expectedPin = activeCampaign.accessPin || "2026";
+    const valid = pinOrPassword === expectedPin;
+
     if (valid) {
-      setIsSessionLocked(false);
-      setFailedUnlockAttempts(0);
-      logAuditEvent(
+      localStorage.setItem(LOCK_STORAGE_KEY, "false");
+      localStorage.setItem(ATTEMPTS_STORAGE_KEY, "0");
+      localStorage.setItem(LOCKOUT_STORAGE_KEY, "0");
+      emitSecurityStoreChange();
+
+      void logAuditEvent(
         "SESSION_UNLOCKED",
         currentUser.id,
         currentUser.name,
@@ -956,22 +1341,25 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         "VERIFIED"
       );
       return true;
-    } else {
-      setFailedUnlockAttempts((prev) => {
-        const next = prev + 1;
-        if (next >= 5) {
-          logAuditEvent(
-            "BRUTE_FORCE_LOCKOUT",
-            currentUser.id,
-            currentUser.name,
-            `Excessive failed PIN attempts (${next}). Account temporarily locked.`,
-            "ALERT"
-          );
-        }
-        return next;
-      });
-      return false;
     }
+
+    const nextAttempts = (Number(localStorage.getItem(ATTEMPTS_STORAGE_KEY) || "0") || 0) + 1;
+    localStorage.setItem(ATTEMPTS_STORAGE_KEY, String(nextAttempts));
+
+    if (nextAttempts >= MAX_FAILED_UNLOCK_ATTEMPTS) {
+      const cooldownUntil = now + LOCKOUT_DURATION_MS;
+      localStorage.setItem(LOCKOUT_STORAGE_KEY, String(cooldownUntil));
+      void logAuditEvent(
+        "BRUTE_FORCE_LOCKOUT",
+        currentUser.id,
+        currentUser.name,
+        `Excessive failed PIN attempts (${nextAttempts}). Vault locked for 30 seconds.`,
+        "ALERT"
+      );
+    }
+
+    emitSecurityStoreChange();
+    return false;
   };
 
   const clearSecurityViolation = () => {
@@ -979,12 +1367,94 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   };
 
   // ─── CRYPTOGRAPHIC LEDGER INTEGRITY SCANNER ────────────────────────
-  const verifyLedgerIntegrity = async (): Promise<LedgerIntegrityReport> => {
-    const tampered: string[] = [];
-    let validCount = 0;
 
-    for (const expense of expenses) {
-      const expectedHash = await computeExpenseHash({
+  const verifyLedgerIntegrity = useCallback(
+    async (silent: boolean = false): Promise<LedgerIntegrityReport> => {
+      const report = await evaluateWorkspaceIntegrity(activeWorkspace);
+      setLedgerReport(report);
+
+      if (!silent) {
+        await logAuditEvent(
+          report.isValid ? "INTEGRITY_SCAN_COMPLETED" : "INTEGRITY_TAMPER_DETECTED",
+          "ledger-root",
+          `${activeCampaign.politicianName} Cryptographic Audit`,
+          report.isValid
+            ? `Integrity scan verified ${report.validRecordsCount}/${report.totalRecordsChecked} expense seals and ${report.validAuditEntriesCount}/${report.auditEntriesChecked} audit blocks. Merkle Root: ${report.merkleRoot.substring(0, 16)}...`
+            : `ALERT: Detected ${report.tamperedRecords.length} tampered expense record(s) [${report.tamperedRecords.join(", ")}] and ${report.brokenAuditEntries?.length || 0} broken audit chain block(s)!`,
+          report.isValid ? "VERIFIED" : "ALERT"
+        );
+      }
+
+      return report;
+    },
+    [activeWorkspace, activeCampaign.politicianName, logAuditEvent]
+  );
+
+  const resealLedgerIntegrity = useCallback(async (): Promise<LedgerIntegrityReport | null> => {
+    if (
+      !enforcePermission(
+        canManageSettings(currentUser.role),
+        "re-seal cryptographic ledger hashes",
+        "Politician or Admin"
+      )
+    ) {
+      return null;
+    }
+
+    const sealedExpenses = await Promise.all(
+      activeWorkspace.expenses.map(async (exp) => ({
+        ...exp,
+        integrityHash: await computeExpenseHash({
+          id: exp.id,
+          amount: exp.amount,
+          currency: exp.currency,
+          expenseDate: exp.expenseDate,
+          vendorName: exp.vendorName,
+          categoryId: exp.categoryId,
+          status: exp.status,
+          createdById: exp.createdById,
+          approvedBy: exp.approvedBy,
+        }),
+      }))
+    );
+
+    const updatedWs: CampaignWorkspaceData = {
+      ...activeWorkspace,
+      expenses: sealedExpenses,
+      ledgerSealed: true,
+    };
+
+    setWorkspaces((prev) => ({
+      ...prev,
+      [effectiveCampaignId]: updatedWs,
+    }));
+
+    const report = await evaluateWorkspaceIntegrity(updatedWs);
+    setLedgerReport(report);
+
+    await logAuditEvent(
+      "INTEGRITY_RESEALED_BY_ADMIN",
+      "ledger-root",
+      `${activeCampaign.politicianName} Ledger Re-Seal`,
+      `Authorized re-seal completed by ${currentUser.name} (${currentUser.role}). Merkle Root: ${report.merkleRoot.substring(0, 16)}...`,
+      "ALERT"
+    );
+
+    return report;
+  }, [
+    activeWorkspace,
+    activeCampaign.politicianName,
+    effectiveCampaignId,
+    currentUser,
+    enforcePermission,
+    logAuditEvent,
+  ]);
+
+  // ─── EXPENSE MUTATIONS WITH RBAC, SHA-256 SEAL & 2FA GATING ────────
+
+  const sealExpensePatch = useCallback(
+    async (campaignId: string, expense: MockExpense) => {
+      const integrityHash = await computeExpenseHash({
         id: expense.id,
         amount: expense.amount,
         currency: expense.currency,
@@ -996,38 +1466,76 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         approvedBy: expense.approvedBy,
       });
 
-      if (expectedHash && expectedHash.length === 64) {
-        validCount++;
-      } else {
-        tampered.push(expense.id);
-      }
-    }
+      setWorkspaces((prev) => {
+        const ws = prev[campaignId];
+        if (!ws) return prev;
+        return {
+          ...prev,
+          [campaignId]: {
+            ...ws,
+            ledgerSealed: true,
+            expenses: ws.expenses.map((exp) =>
+              exp.id === expense.id ? { ...exp, integrityHash } : exp
+            ),
+          },
+        };
+      });
+    },
+    []
+  );
 
-    const report: LedgerIntegrityReport = {
-      isValid: tampered.length === 0,
-      totalRecordsChecked: expenses.length,
-      validRecordsCount: validCount,
-      tamperedRecords: tampered,
-      lastScannedAt: new Date().toISOString(),
-      merkleRoot: auditLogs[0]?.hash || "MERKLE_ROOT_0x892a",
-    };
+  const finalizeApproveExpense = useCallback(
+    async (target: MockExpense, mfaVerified: boolean) => {
+      const approvedAt = new Date().toISOString();
+      const updatedExpense: MockExpense = {
+        ...target,
+        status: "APPROVED" as ExpenseStatus,
+        approvedBy: currentUser.name,
+        approvedAt,
+        rejectionReason: undefined,
+      };
+      const integrityHash = await computeExpenseHash({
+        id: updatedExpense.id,
+        amount: updatedExpense.amount,
+        currency: updatedExpense.currency,
+        expenseDate: updatedExpense.expenseDate,
+        vendorName: updatedExpense.vendorName,
+        categoryId: updatedExpense.categoryId,
+        status: updatedExpense.status,
+        createdById: updatedExpense.createdById,
+        approvedBy: updatedExpense.approvedBy,
+      });
 
-    setLedgerReport(report);
+      updateWorkspace(effectiveCampaignId, (ws) => ({
+        ...ws,
+        ledgerSealed: true,
+        expenses: ws.expenses.map((exp) =>
+          exp.id === target.id ? { ...updatedExpense, integrityHash } : exp
+        ),
+      }));
 
-    await logAuditEvent(
-      "INTEGRITY_SCAN_COMPLETED",
-      "ledger-root",
-      `${activeCampaign.politicianName} Cryptographic Audit`,
-      `Integrity scan verified ${validCount}/${expenses.length} records. Merkle Root: ${report.merkleRoot.substring(0, 16)}...`,
-      "VERIFIED"
-    );
-
-    return report;
-  };
-
-  // ─── EXPENSE MUTATIONS WITH RBAC & SEPARATION OF DUTIES ────────────
+      await logAuditEvent(
+        mfaVerified ? "MFA_HIGH_VALUE_APPROVED" : "EXPENSE_APPROVED",
+        target.id,
+        target.description,
+        `Approved by ${currentUser.name} (${currentUser.role})${mfaVerified ? " with TOTP 2FA verification" : ""}. Amount: ${formatMoney(target.amount)}. Vendor: ${target.vendorName || "N/A"}`,
+        "VERIFIED"
+      );
+    },
+    [currentUser, effectiveCampaignId, updateWorkspace, logAuditEvent, formatMoney]
+  );
 
   const addExpense: AppContextType["addExpense"] = async (data) => {
+    if (
+      !enforcePermission(
+        canCreateExpense(currentUser.role),
+        "create expense records",
+        "Politician, Campaign Manager, Staff, or Admin"
+      )
+    ) {
+      return;
+    }
+
     const category = categories.find((c) => c.id === data.categoryId);
     const event = events.find((e) => e.id === data.eventId);
 
@@ -1056,8 +1564,21 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
           : undefined,
     };
 
+    newExpense.integrityHash = await computeExpenseHash({
+      id: newExpense.id,
+      amount: newExpense.amount,
+      currency: newExpense.currency,
+      expenseDate: newExpense.expenseDate,
+      vendorName: newExpense.vendorName,
+      categoryId: newExpense.categoryId,
+      status: newExpense.status,
+      createdById: newExpense.createdById,
+      approvedBy: newExpense.approvedBy,
+    });
+
     updateWorkspace(effectiveCampaignId, (ws) => ({
       ...ws,
+      ledgerSealed: true,
       expenses: [newExpense, ...ws.expenses],
     }));
 
@@ -1071,15 +1592,30 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const updateExpense = async (id: string, updates: Partial<MockExpense>) => {
+    if (
+      !enforcePermission(
+        canEditExpense(currentUser.role),
+        "modify expense records",
+        "Politician, Campaign Manager, Staff, or Admin"
+      )
+    ) {
+      return;
+    }
+
+    const existing = expenses.find((e) => e.id === id);
+    if (!existing) return;
+    const merged = { ...existing, ...updates };
+
     updateWorkspace(effectiveCampaignId, (ws) => ({
       ...ws,
-      expenses: ws.expenses.map((exp) => (exp.id === id ? { ...exp, ...updates } : exp)),
+      expenses: ws.expenses.map((exp) => (exp.id === id ? merged : exp)),
     }));
+    await sealExpensePatch(effectiveCampaignId, merged);
 
     await logAuditEvent(
       "EXPENSE_UPDATED",
       id,
-      updates.description || id,
+      updates.description || existing.description,
       `Expense updated by ${currentUser.name}. Attributes modified: ${Object.keys(updates).join(", ")}`,
       "LOGGED"
     );
@@ -1087,6 +1623,24 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
 
   const deleteExpense = async (id: string) => {
     const target = expenses.find((e) => e.id === id);
+    if (!target) return;
+
+    const canDeleteThis =
+      currentUser.role === "ADMIN" ||
+      (canEditExpense(currentUser.role) &&
+        target.status === "DRAFT" &&
+        target.createdById === currentUser.id);
+
+    if (
+      !enforcePermission(
+        canDeleteThis,
+        "delete an expense record",
+        "Admin (any) or Creator (DRAFT only)"
+      )
+    ) {
+      return;
+    }
+
     updateWorkspace(effectiveCampaignId, (ws) => ({
       ...ws,
       expenses: ws.expenses.filter((exp) => exp.id !== id),
@@ -1095,8 +1649,8 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     await logAuditEvent(
       "EXPENSE_DELETED",
       id,
-      target?.description || id,
-      `Expense permanently removed by ${currentUser.name} (${currentUser.role}). Amount: ${target?.currency || "KES"} ${target?.amount || 0}`,
+      target.description,
+      `Expense permanently removed by ${currentUser.name} (${currentUser.role}). Amount: ${target.currency} ${target.amount}`,
       "ALERT"
     );
   };
@@ -1105,11 +1659,21 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     const target = expenses.find((e) => e.id === id);
     if (!target) return false;
 
+    if (
+      !enforcePermission(
+        canApproveExpense(currentUser.role),
+        "approve expenses",
+        "Auditor, Politician, or Admin"
+      )
+    ) {
+      return false;
+    }
+
     if (securitySettings.separationOfDuties && target.createdById === currentUser.id) {
       setSecurityViolation(
         `Security Policy Enforcement: Separation of Duties (Four-Eyes Principle) prevents self-approval. You created "${target.description}". An independent auditor or candidate must review and authorize this expense.`
       );
-      logAuditEvent(
+      void logAuditEvent(
         "SELF_APPROVAL_PREVENTED",
         target.id,
         target.description,
@@ -1119,59 +1683,146 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
       return false;
     }
 
+    // Require 2FA verification for large expenditures before approving
     if (
       securitySettings.require2FAForLargeExpenses &&
-      target.amount >= securitySettings.largeExpenseThreshold &&
-      !securitySettings.twoFactorEnabled
+      target.amount >= securitySettings.largeExpenseThreshold
     ) {
-      setIsTwoFactorModalOpen(true);
+      if (!securitySettings.twoFactorEnabled) {
+        ensureTotpSecret();
+        setPending2FAId(target.id);
+        setIsTwoFactorModalOpen(true);
+        return false;
+      }
+      setRequireChallengeModalId(target.id);
+      return false;
+    }
+
+    void finalizeApproveExpense(target, false);
+    return true;
+  };
+
+  const complete2FAEnrollment = async (
+    totpCode: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const secret = ensureTotpSecret();
+    const valid = await verifyTotpCode(secret, totpCode);
+    if (!valid) {
+      return {
+        ok: false,
+        error: "Invalid 6-digit TOTP token. Verify using your authenticator code.",
+      };
     }
 
     updateWorkspace(effectiveCampaignId, (ws) => ({
       ...ws,
-      expenses: ws.expenses.map((exp) =>
-        exp.id === id
-          ? {
-              ...exp,
-              status: "APPROVED" as ExpenseStatus,
-              approvedBy: currentUser.name,
-              approvedAt: new Date().toISOString(),
-              rejectionReason: undefined,
-            }
-          : exp
-      ),
+      securitySettings: {
+        ...ws.securitySettings,
+        twoFactorEnabled: true,
+        totpSecret: secret,
+      },
     }));
 
-    logAuditEvent(
-      "EXPENSE_APPROVED",
-      target.id,
-      target.description,
-      `Approved by ${currentUser.name} (${currentUser.role}). Amount: ${formatMoney(target.amount)}. Vendor: ${target.vendorName || "N/A"}`,
+    await logAuditEvent(
+      "MFA_TOTP_ENABLED",
+      "sec-mfa",
+      "Two-Factor Authentication",
+      "TOTP Two-Factor Authenticator verified and bound to campaign security policy.",
       "VERIFIED"
     );
 
-    return true;
+    // If enrollment was triggered mid-approval for a high-value claim, finalize it cleanly
+    if (pending2FAId) {
+      const pendingTarget = expenses.find((e) => e.id === pending2FAId);
+      setPending2FAId(null);
+      if (pendingTarget) {
+        await finalizeApproveExpense(pendingTarget, true);
+      }
+    }
+
+    return { ok: true };
+  };
+
+  const confirm2FAApproval = async (
+    totpCode: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!requireChallengeModalId) {
+      return { ok: false, error: "No pending approval challenge." };
+    }
+    const target = expenses.find((e) => e.id === requireChallengeModalId);
+    if (!target) {
+      setRequireChallengeModalId(null);
+      return { ok: false, error: "Expense record no longer exists." };
+    }
+
+    const secret = ensureTotpSecret();
+    const valid = await verifyTotpCode(secret, totpCode);
+    if (!valid) {
+      void logAuditEvent(
+        "MFA_CHALLENGE_FAILED",
+        target.id,
+        target.description,
+        `Failed 2FA step-up token entered by ${currentUser.name} while attempting high-value approval.`,
+        "ALERT"
+      );
+      return { ok: false, error: "Invalid 6-digit TOTP code. Approval blocked." };
+    }
+
+    setRequireChallengeModalId(null);
+    await finalizeApproveExpense(target, true);
+    return { ok: true };
+  };
+
+  const cancel2FAApproval = () => {
+    if (pending2FAApprovalExpense) {
+      void logAuditEvent(
+        "MFA_CHALLENGE_CANCELLED",
+        pending2FAApprovalExpense.id,
+        pending2FAApprovalExpense.description,
+        `High-value approval cancelled before 2FA sign-off by ${currentUser.name}.`,
+        "LOGGED"
+      );
+    }
+    setRequireChallengeModalId(null);
   };
 
   const rejectExpense = async (id: string, reason: string) => {
     const target = expenses.find((e) => e.id === id);
+    if (!target) return;
+
+    if (
+      !enforcePermission(
+        canApproveExpense(currentUser.role),
+        "reject expenses",
+        "Auditor, Politician, or Admin"
+      )
+    ) {
+      return;
+    }
+
+    if (securitySettings.separationOfDuties && target.createdById === currentUser.id) {
+      setSecurityViolation(
+        `Security Policy Enforcement: Four-Eyes Separation of Duties requires an independent Auditor or Campaign Principal to review "${target.description}".`
+      );
+      return;
+    }
+
+    const updated = {
+      ...target,
+      status: "REJECTED" as ExpenseStatus,
+      rejectionReason: reason,
+    };
+
     updateWorkspace(effectiveCampaignId, (ws) => ({
       ...ws,
-      expenses: ws.expenses.map((exp) =>
-        exp.id === id
-          ? {
-              ...exp,
-              status: "REJECTED" as ExpenseStatus,
-              rejectionReason: reason,
-            }
-          : exp
-      ),
+      expenses: ws.expenses.map((exp) => (exp.id === id ? updated : exp)),
     }));
+    await sealExpensePatch(effectiveCampaignId, updated);
 
     await logAuditEvent(
       "EXPENSE_REJECTED",
       id,
-      target?.description || id,
+      target.description,
       `Rejected by ${currentUser.name} (${currentUser.role}). Reason: ${reason}`,
       "REJECTED"
     );
@@ -1180,6 +1831,16 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   // ─── EVENT MUTATIONS ───────────────────────────────────────────────
 
   const addEvent: AppContextType["addEvent"] = async (data) => {
+    if (
+      !enforcePermission(
+        canManageEvents(currentUser.role),
+        "schedule campaign events",
+        "Politician, Campaign Manager, or Admin"
+      )
+    ) {
+      return;
+    }
+
     const newEvent: MockEvent = {
       ...data,
       id: `evt-${Date.now()}`,
@@ -1199,6 +1860,16 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const updateEvent = async (id: string, updates: Partial<MockEvent>) => {
+    if (
+      !enforcePermission(
+        canManageEvents(currentUser.role),
+        "update campaign events",
+        "Politician, Campaign Manager, or Admin"
+      )
+    ) {
+      return;
+    }
+
     updateWorkspace(effectiveCampaignId, (ws) => ({
       ...ws,
       events: ws.events.map((evt) => (evt.id === id ? { ...evt, ...updates } : evt)),
@@ -1213,6 +1884,16 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const deleteEvent = async (id: string) => {
+    if (
+      !enforcePermission(
+        canManageEvents(currentUser.role),
+        "delete campaign events",
+        "Politician, Campaign Manager, or Admin"
+      )
+    ) {
+      return;
+    }
+
     const target = events.find((e) => e.id === id);
     updateWorkspace(effectiveCampaignId, (ws) => ({
       ...ws,
@@ -1230,6 +1911,16 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   // ─── CATEGORY & BUDGET LIMIT MUTATIONS ────────────────────────────
 
   const updateCategoryLimit = async (categoryId: string, budgetLimit: number) => {
+    if (
+      !enforcePermission(
+        canManageEvents(currentUser.role),
+        "modify budget limits",
+        "Politician, Campaign Manager, or Admin"
+      )
+    ) {
+      return;
+    }
+
     const target = categories.find((c) => c.id === categoryId);
     updateWorkspace(effectiveCampaignId, (ws) => ({
       ...ws,
@@ -1252,6 +1943,16 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     colorHex: string;
     budgetLimit: number;
   }) => {
+    if (
+      !enforcePermission(
+        canManageEvents(currentUser.role),
+        "create budget categories",
+        "Politician, Campaign Manager, or Admin"
+      )
+    ) {
+      return;
+    }
+
     const newCat: MockCategory = {
       id: `cat-${Date.now()}`,
       name: category.name.trim(),
@@ -1347,18 +2048,26 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
 
         securitySettings,
         updateSecuritySettings,
+        updateCampaignAccessPin,
         isSessionLocked,
         lockSession,
         unlockSession,
         failedUnlockAttempts,
+        lockoutUntil,
         auditLogs,
         logAuditEvent,
         verifyLedgerIntegrity,
+        resealLedgerIntegrity,
         ledgerReport,
         securityViolation,
         clearSecurityViolation,
         isTwoFactorModalOpen,
         setIsTwoFactorModalOpen,
+        ensureTotpSecret,
+        complete2FAEnrollment,
+        pending2FAApprovalExpense,
+        confirm2FAApproval,
+        cancel2FAApproval,
       }}
     >
       {children}

@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { useApp } from "@/context/AppContext";
 import { formatDate, copyToClipboard } from "@/lib/utils";
+import { redactSensitiveText } from "@/lib/crypto";
 import { getCampaignAccentClasses, getNameInitials } from "@/lib/campaign-theme";
 import {
   CheckCircle2,
@@ -30,6 +31,9 @@ export const PublicTransparencyView = () => {
   const inspectedCampaign =
     campaigns.find((c) => c.id === inspectedCampaignId) || activeCampaign;
   const inspectedWs = getCampaignWorkspace(inspectedCampaign.id);
+
+  const redactPublic = (val: string) =>
+    inspectedWs.securitySettings.piiMaskingEnabled ? redactSensitiveText(val) : val;
 
   // ONLY approved expenses are visible to the public
   const approvedExpenses = inspectedWs.expenses.filter((e) => e.status === "APPROVED");
@@ -240,10 +244,10 @@ export const PublicTransparencyView = () => {
                         {formatDate(exp.expenseDate)}
                       </td>
                       <td className="py-3.5 px-4 font-semibold text-gray-900 dark:text-white">
-                        {exp.description}
+                        {redactPublic(exp.description)}
                       </td>
                       <td className="py-3.5 px-4 text-gray-600 dark:text-gray-300">
-                        {exp.vendorName || "Certified Supplier"}
+                        {redactPublic(exp.vendorName || "Certified Supplier")}
                       </td>
                       <td className="py-3.5 px-4">
                         <span className="inline-flex items-center gap-1 rounded bg-gray-100 dark:bg-gray-800 px-2 py-0.5 text-[11px] font-medium text-gray-700 dark:text-gray-300">

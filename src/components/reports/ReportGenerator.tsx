@@ -2,10 +2,11 @@
 
 import React, { useState } from "react";
 import { useApp } from "@/context/AppContext";
+import { redactSensitiveText } from "@/lib/crypto";
 import { FileSpreadsheet, Printer, Shield } from "lucide-react";
 
 export const ReportGenerator = () => {
-  const { expenses, events, categories, formatMoney, activeCampaign, allUsers } = useApp();
+  const { expenses, events, categories, formatMoney, activeCampaign, allUsers, securitySettings } = useApp();
   const leadAuditor = allUsers.find((u) => u.role === "AUDITOR");
   const candidateOwner = allUsers.find((u) => u.role === "POLITICIAN");
 
@@ -51,14 +52,17 @@ export const ReportGenerator = () => {
     .filter((e) => e.status === "APPROVED" || e.status === "SUBMITTED")
     .reduce((sum, e) => sum + e.amount, 0);
 
+  const redact = (value: string) =>
+    securitySettings.piiMaskingEnabled ? redactSensitiveText(value) : value;
+
   const handleExportCSV = () => {
     const headers = "ID,Date,Description,Vendor,Category,Event,AmountKES,Status,ApprovedBy";
     const rows = reportExpenses.map((e) =>
       [
         e.id,
         e.expenseDate,
-        `"${e.description.replace(/"/g, '""')}"`,
-        `"${(e.vendorName || "").replace(/"/g, '""')}"`,
+        `"${redact(e.description).replace(/"/g, '""')}"`,
+        `"${redact(e.vendorName || "").replace(/"/g, '""')}"`,
         `"${e.categoryName}"`,
         `"${(e.eventName || "General Campaign").replace(/"/g, '""')}"`,
         e.amount,
@@ -257,10 +261,10 @@ export const ReportGenerator = () => {
                     {exp.expenseDate}
                   </td>
                   <td className="py-2.5 px-3 font-sans font-medium text-gray-900 dark:text-white">
-                    {exp.description}
+                    {redact(exp.description)}
                   </td>
                   <td className="py-2.5 px-3 text-gray-600 dark:text-gray-400">
-                    {exp.vendorName || "Direct / Cash"}
+                    {redact(exp.vendorName || "Direct / Cash")}
                   </td>
                   <td className="py-2.5 px-3 font-sans text-gray-700 dark:text-gray-300">
                     {exp.categoryIcon} {exp.categoryName}

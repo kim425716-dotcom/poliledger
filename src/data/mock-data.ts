@@ -67,6 +67,7 @@ export interface MockExpense {
   approvedBy?: string;
   approvedAt?: string;
   createdAt: string;
+  integrityHash?: string;
 }
 
 export interface MockBudgetAlert {
@@ -89,6 +90,7 @@ export interface CampaignWorkspaceData {
   expenses: MockExpense[];
   auditLogs: AuditLogEntry[];
   securitySettings: SecuritySettings;
+  ledgerSealed?: boolean;
 }
 
 /** Generate scaled IEBC-ready campaign categories for any politician budget cap. */
