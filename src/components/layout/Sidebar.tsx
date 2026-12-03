@@ -26,6 +26,7 @@ export const Sidebar = () => {
     dismissedAlerts,
     totalSpent,
     formatMoney,
+    ledgerReport,
   } = useApp();
 
   const pendingApprovalsCount = expenses.filter((e) => e.status === "SUBMITTED").length;
@@ -91,8 +92,11 @@ export const Sidebar = () => {
       id: "security",
       label: "Security Center",
       icon: ShieldCheck,
-      badge: "A+",
-      badgeColor: "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300",
+      badge: ledgerReport?.isValid === false ? "ALERT" : "A+",
+      badgeColor:
+        ledgerReport?.isValid === false
+          ? "bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300"
+          : "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300",
     },
   ];
 

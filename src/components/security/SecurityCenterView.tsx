@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react";
 import { useApp } from "@/context/AppContext";
 import { canManageSettings } from "@/lib/auth";
+import { sha256 } from "@/lib/crypto";
 import {
   ShieldCheck,
   ShieldAlert,
@@ -144,7 +145,12 @@ export const SecurityCenterView = () => {
         "All financial events comply with Election Campaign Financing Act and Independent Electoral & Boundaries Commission standards.",
     };
 
-    const blob = new Blob([JSON.stringify(manifest, null, 2)], {
+    const signedPayload = {
+      ...manifest,
+      manifestChecksumSha256: await sha256(JSON.stringify(manifest)),
+    };
+
+    const blob = new Blob([JSON.stringify(signedPayload, null, 2)], {
       type: "application/json",
     });
     const url = URL.createObjectURL(blob);

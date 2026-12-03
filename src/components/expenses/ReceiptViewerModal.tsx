@@ -166,6 +166,9 @@ export const ReceiptViewerModal = () => {
 
               <div className="border-t border-dashed border-gray-300 dark:border-gray-700 pt-2 text-center text-[10px] text-gray-400 dark:text-gray-500">
                 <p>ATTACHMENT: {exp.receiptName}</p>
+                {exp.receiptHash && (
+                  <p className="truncate">FILE SHA-256: {exp.receiptHash.slice(0, 24)}...</p>
+                )}
                 <p>DIGITALLY SIGNED FOR POLILEDGER AUDIT</p>
               </div>
             </div>

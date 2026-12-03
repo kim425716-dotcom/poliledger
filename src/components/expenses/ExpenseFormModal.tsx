@@ -2,7 +2,11 @@
 
 import React, { useState } from "react";
 import { useApp, EXCHANGE_RATES } from "@/context/AppContext";
-import { X, Upload, CheckCircle2, Trash2 } from "lucide-react";
+import { sha256Bytes } from "@/lib/crypto";
+import { isValidFileType } from "@/lib/utils";
+import { X, Upload, CheckCircle2, Trash2, AlertCircle } from "lucide-react";
+
+const MAX_RECEIPT_BYTES = 10 * 1024 * 1024;
 
 const ExpenseFormContent = ({
   initialEventId,
@@ -28,11 +32,31 @@ const ExpenseFormContent = ({
   const [notes, setNotes] = useState("");
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
   const [receiptDataUrl, setReceiptDataUrl] = useState<string | null>(null);
+  const [receiptHash, setReceiptHash] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
-  const handleFileSelect = (file: File) => {
+  const handleFileSelect = async (file: File) => {
+    setUploadError(null);
+    if (!isValidFileType(file.name)) {
+      setUploadError("Unsupported file type. Allowed formats: PDF, PNG, JPG, JPEG, WEBP.");
+      return;
+    }
+    if (file.size > MAX_RECEIPT_BYTES) {
+      setUploadError("File exceeds maximum 10 MB security limit.");
+      return;
+    }
+
     setReceiptFile(file);
-    // Keep small files in localStorage safely via Data URL so Download works on the viewer modal
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const digest = await sha256Bytes(new Uint8Array(buffer));
+      setReceiptHash(digest);
+    } catch {
+      setReceiptHash(null);
+    }
+
     if (file.size <= 1_500_000) {
       const reader = new FileReader();
       reader.onload = () => {
@@ -73,6 +97,7 @@ const ExpenseFormContent = ({
         ? `${Math.max(1, Math.round(receiptFile.size / 1024))} KB`
         : "420 KB",
       receiptUrl: receiptDataUrl || undefined,
+      receiptHash: receiptHash || undefined,
     });
 
     onClose();
@@ -241,7 +266,7 @@ const ExpenseFormContent = ({
           {/* Supporting Receipt / Document Upload */}
           <div>
             <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">
-              Attach Receipt / Official Invoice (Photo or PDF)
+              Attach Receipt / Official Invoice (Photo or PDF, SHA-256 hashed)
             </label>
             <div
               onDragOver={(e) => {
@@ -253,7 +278,7 @@ const ExpenseFormContent = ({
                 e.preventDefault();
                 setIsDragging(false);
                 if (e.dataTransfer.files?.[0]) {
-                  handleFileSelect(e.dataTransfer.files[0]);
+                  void handleFileSelect(e.dataTransfer.files[0]);
                 }
               }}
               className={`flex justify-center rounded-xl border-2 border-dashed px-6 py-5 transition-colors ${
@@ -264,20 +289,29 @@ const ExpenseFormContent = ({
             >
               <div className="text-center">
                 {receiptFile ? (
-                  <div className="flex items-center justify-center gap-2 text-emerald-600 dark:text-emerald-400">
-                    <CheckCircle2 className="h-5 w-5 shrink-0" />
-                    <span className="text-xs font-bold">{receiptFile.name}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setReceiptFile(null);
-                        setReceiptDataUrl(null);
-                      }}
-                      className="rounded p-1 text-gray-400 hover:text-rose-600 dark:hover:text-rose-400"
-                      title="Remove attachment"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-center gap-2 text-emerald-600 dark:text-emerald-400">
+                      <CheckCircle2 className="h-5 w-5 shrink-0" />
+                      <span className="text-xs font-bold">{receiptFile.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReceiptFile(null);
+                          setReceiptDataUrl(null);
+                          setReceiptHash(null);
+                          setUploadError(null);
+                        }}
+                        className="rounded p-1 text-gray-400 hover:text-rose-600 dark:hover:text-rose-400"
+                        title="Remove attachment"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                    {receiptHash && (
+                      <p className="font-mono text-[10px] text-gray-400 dark:text-gray-500">
+                        SHA-256: {receiptHash.slice(0, 24)}...
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <>
@@ -289,7 +323,7 @@ const ExpenseFormContent = ({
                           type="file"
                           accept=".pdf,.png,.jpg,.jpeg,.webp"
                           onChange={(e) => {
-                            if (e.target.files?.[0]) handleFileSelect(e.target.files[0]);
+                            if (e.target.files?.[0]) void handleFileSelect(e.target.files[0]);
                           }}
                           className="sr-only"
                         />
@@ -303,6 +337,12 @@ const ExpenseFormContent = ({
                 )}
               </div>
             </div>
+            {uploadError && (
+              <p className="mt-1.5 flex items-center gap-1 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{uploadError}</span>
+              </p>
+            )}
           </div>
 
           {/* Notes */}

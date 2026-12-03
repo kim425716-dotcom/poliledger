@@ -88,22 +88,27 @@ function sha256BytesFallback(bytes: Uint8Array): Uint8Array {
 }
 
 /**
- * Computes a genuine SHA-256 hex digest for any arbitrary UTF-8 string.
+ * Computes a genuine SHA-256 hex digest from raw binary file bytes (e.g. receipt uploads).
  */
-export async function sha256(message: string): Promise<string> {
-  const bytes = new TextEncoder().encode(message);
+export async function sha256Bytes(bytes: Uint8Array): Promise<string> {
   let digestBytes: Uint8Array;
-
   if (typeof window !== "undefined" && window.crypto?.subtle) {
-    const hashBuffer = await window.crypto.subtle.digest("SHA-256", bytes);
+    const copy = new Uint8Array(bytes).buffer;
+    const hashBuffer = await window.crypto.subtle.digest("SHA-256", copy);
     digestBytes = new Uint8Array(hashBuffer);
   } else {
     digestBytes = sha256BytesFallback(bytes);
   }
-
   return Array.from(digestBytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+/**
+ * Computes a genuine SHA-256 hex digest for any arbitrary UTF-8 string.
+ */
+export async function sha256(message: string): Promise<string> {
+  return sha256Bytes(new TextEncoder().encode(message));
 }
 
 /**
@@ -156,6 +161,43 @@ export async function computeExpenseHash(expense: {
   ].join("|");
 
   return sha256(`POLI-EXPENSE-V1|${canonicalPayload}`);
+}
+
+/**
+ * Extended SHA-256 seal (v2) binding description, linked event, receipt filename, and file digest.
+ */
+export async function computeExpenseHashV2(expense: {
+  id: string;
+  amount: number;
+  currency: string;
+  expenseDate: string;
+  description?: string;
+  vendorName?: string;
+  categoryId: string;
+  eventId?: string;
+  status: string;
+  createdById?: string;
+  approvedBy?: string;
+  receiptName?: string;
+  receiptHash?: string;
+}): Promise<string> {
+  const canonicalPayload = [
+    expense.id,
+    expense.amount.toFixed(2),
+    expense.currency,
+    expense.expenseDate,
+    expense.description || "",
+    expense.vendorName || "NONE",
+    expense.categoryId,
+    expense.eventId || "GENERAL",
+    expense.status,
+    expense.createdById || "SYSTEM",
+    expense.approvedBy || "UNAPPROVED",
+    expense.receiptName || "NO_RECEIPT",
+    expense.receiptHash || "NO_DIGEST",
+  ].join("|");
+
+  return sha256(`POLI-EXPENSE-V2|${canonicalPayload}`);
 }
 
 /**

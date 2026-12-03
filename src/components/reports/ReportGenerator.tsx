@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { useApp } from "@/context/AppContext";
 import { redactSensitiveText } from "@/lib/crypto";
+import { escapeCsvCell } from "@/lib/utils";
 import { FileSpreadsheet, Printer, Shield } from "lucide-react";
 
 export const ReportGenerator = () => {
@@ -59,15 +60,15 @@ export const ReportGenerator = () => {
     const headers = "ID,Date,Description,Vendor,Category,Event,AmountKES,Status,ApprovedBy";
     const rows = reportExpenses.map((e) =>
       [
-        e.id,
-        e.expenseDate,
-        `"${redact(e.description).replace(/"/g, '""')}"`,
-        `"${redact(e.vendorName || "").replace(/"/g, '""')}"`,
-        `"${e.categoryName}"`,
-        `"${(e.eventName || "General Campaign").replace(/"/g, '""')}"`,
+        escapeCsvCell(e.id),
+        escapeCsvCell(e.expenseDate),
+        escapeCsvCell(redact(e.description)),
+        escapeCsvCell(redact(e.vendorName || "")),
+        escapeCsvCell(e.categoryName),
+        escapeCsvCell(e.eventName || "General Campaign"),
         e.amount,
-        e.status,
-        `"${e.approvedBy || ""}"`,
+        escapeCsvCell(e.status),
+        escapeCsvCell(e.approvedBy || ""),
       ].join(",")
     );
 

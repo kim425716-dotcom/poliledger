@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useApp } from "@/context/AppContext";
-import { formatDate } from "@/lib/utils";
+import { formatDate, escapeCsvCell } from "@/lib/utils";
 import {
   FileText,
   CheckCircle,
@@ -94,21 +94,21 @@ export const ExpenseList = () => {
 
   const totalFilteredAmount = filteredExpenses.reduce((sum, e) => sum + e.amount, 0);
 
-  // CSV Export
+  // CSV Export (protected against formula injection CWE-1236)
   const handleExportCSV = () => {
     const headers = "ID,Date,Description,Vendor,Category,Event,Amount,Status,ApprovedBy,Notes";
     const rows = filteredExpenses.map((e) =>
       [
-        e.id,
-        e.expenseDate,
-        `"${e.description.replace(/"/g, '""')}"`,
-        `"${(e.vendorName || "").replace(/"/g, '""')}"`,
-        `"${e.categoryName}"`,
-        `"${(e.eventName || "General Campaign").replace(/"/g, '""')}"`,
+        escapeCsvCell(e.id),
+        escapeCsvCell(e.expenseDate),
+        escapeCsvCell(e.description),
+        escapeCsvCell(e.vendorName || ""),
+        escapeCsvCell(e.categoryName),
+        escapeCsvCell(e.eventName || "General Campaign"),
         e.amount,
-        e.status,
-        `"${e.approvedBy || ""}"`,
-        `"${(e.notes || "").replace(/"/g, '""')}"`,
+        escapeCsvCell(e.status),
+        escapeCsvCell(e.approvedBy || ""),
+        escapeCsvCell(e.notes || ""),
       ].join(",")
     );
 

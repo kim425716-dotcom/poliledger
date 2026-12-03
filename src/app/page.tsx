@@ -27,7 +27,15 @@ import { CampaignsOverviewView } from "@/components/campaigns/CampaignsOverviewV
 import { CampaignFormModal } from "@/components/campaigns/CampaignFormModal";
 
 export default function Home() {
-  const { activeTab, activeCampaignId } = useApp();
+  const { activeTab, activeCampaignId, isSessionLocked } = useApp();
+
+  if (isSessionLocked) {
+    return (
+      <div className="min-h-screen bg-gray-950 font-sans text-gray-100">
+        <SessionLockModal />
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50/60 dark:bg-gray-950 font-sans text-gray-900 dark:text-gray-100 transition-colors">

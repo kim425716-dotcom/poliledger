@@ -63,11 +63,13 @@ export interface MockExpense {
   receiptName?: string;
   receiptUrl?: string;
   receiptSize?: string;
+  receiptHash?: string;
   rejectionReason?: string;
   approvedBy?: string;
   approvedAt?: string;
   createdAt: string;
   integrityHash?: string;
+  integrityVersion?: number;
 }
 
 export interface MockBudgetAlert {

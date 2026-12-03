@@ -5,6 +5,7 @@ import React, {
   useContext,
   useState,
   useEffect,
+  useRef,
   ReactNode,
   useCallback,
   useSyncExternalStore,
@@ -38,6 +39,7 @@ import {
 } from "@/lib/types";
 import {
   computeExpenseHash,
+  computeExpenseHashV2,
   computeAuditEntryHash,
   computeMerkleRoot,
   generateTotpSecret,
@@ -143,6 +145,7 @@ interface AppContextType {
       | "categoryColor"
       | "eventName"
       | "integrityHash"
+      | "integrityVersion"
     >
   ) => void;
   updateExpense: (id: string, updates: Partial<MockExpense>) => void;
@@ -290,39 +293,157 @@ function slugifyCampaignName(name: string, cycle: string): string {
   return base || `campaign-${Date.now()}`;
 }
 
-function buildInitialWorkspaces(): Record<string, CampaignWorkspaceData> {
-  if (typeof window !== "undefined") {
-    const saved = localStorage.getItem("poliledger_v2_workspaces");
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch {}
+const subscribeNoop = () => () => {};
+const getServerNull = () => null;
+
+function createPersistedStore<T>(
+  key: string,
+  fallback: T,
+  validate?: (val: unknown) => boolean,
+  legacyResolver?: () => T | null
+) {
+  let cachedRaw: string | null = null;
+  let cachedVal: T = fallback;
+  const eventName = `poliledger-store-${key}`;
+
+  const subscribe = (cb: () => void) => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === key) cb();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(eventName, cb);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(eventName, cb);
+    };
+  };
+
+  const getSnapshot = (): T => {
+    const raw = localStorage.getItem(key);
+    if (raw === cachedRaw) return cachedVal;
+    cachedRaw = raw;
+
+    if (!raw) {
+      if (legacyResolver) {
+        const legacy = legacyResolver();
+        if (legacy) {
+          cachedVal = legacy;
+          return cachedVal;
+        }
+      }
+      cachedVal = fallback;
+      return cachedVal;
     }
 
-    const legacyExpenses = localStorage.getItem("poliledger_expenses");
-    const legacyEvents = localStorage.getItem("poliledger_events");
-    const legacySecurity = localStorage.getItem("poliledger_security_settings");
-    const legacyAudit = localStorage.getItem("poliledger_audit_logs");
+    try {
+      const parsed = JSON.parse(raw);
+      if (!validate || validate(parsed)) {
+        cachedVal = parsed as T;
+        return cachedVal;
+      }
+    } catch {}
+    cachedVal = fallback;
+    return cachedVal;
+  };
 
-    if (legacyExpenses || legacyEvents || legacySecurity || legacyAudit) {
-      try {
-        return {
-          ...INITIAL_WORKSPACES,
-          "camp-jane-2026": {
-            users: MOCK_USERS,
-            categories: MOCK_CATEGORIES,
-            events: legacyEvents ? JSON.parse(legacyEvents) : MOCK_EVENTS,
-            expenses: legacyExpenses ? JSON.parse(legacyExpenses) : MOCK_EXPENSES,
-            auditLogs: legacyAudit ? JSON.parse(legacyAudit) : MOCK_AUDIT_LOGS,
-            securitySettings: legacySecurity
-              ? JSON.parse(legacySecurity)
-              : DEFAULT_CAMPAIGN_SECURITY_SETTINGS,
-          },
-        };
-      } catch {}
+  const set = (updater: T | ((prev: T) => T)) => {
+    const current = typeof window !== "undefined" ? getSnapshot() : cachedVal;
+    const next = typeof updater === "function" ? (updater as (p: T) => T)(current) : updater;
+    const serialized = JSON.stringify(next);
+    cachedRaw = serialized;
+    cachedVal = next;
+    if (typeof window !== "undefined") {
+      localStorage.setItem(key, serialized);
+      window.dispatchEvent(new Event(eventName));
     }
+  };
+
+  return { subscribe, getSnapshot, getServerSnapshot: () => fallback, set };
+}
+
+function resolveLegacyWorkspaces(): Record<string, CampaignWorkspaceData> | null {
+  if (typeof window === "undefined") return null;
+  const legacyExpenses = localStorage.getItem("poliledger_expenses");
+  const legacyEvents = localStorage.getItem("poliledger_events");
+  const legacySecurity = localStorage.getItem("poliledger_security_settings");
+  const legacyAudit = localStorage.getItem("poliledger_audit_logs");
+
+  if (!legacyExpenses && !legacyEvents && !legacySecurity && !legacyAudit) {
+    return null;
   }
-  return INITIAL_WORKSPACES;
+
+  try {
+    return {
+      ...INITIAL_WORKSPACES,
+      "camp-jane-2026": {
+        users: MOCK_USERS,
+        categories: MOCK_CATEGORIES,
+        events: legacyEvents ? JSON.parse(legacyEvents) : MOCK_EVENTS,
+        expenses: legacyExpenses ? JSON.parse(legacyExpenses) : MOCK_EXPENSES,
+        auditLogs: legacyAudit ? JSON.parse(legacyAudit) : MOCK_AUDIT_LOGS,
+        securitySettings: legacySecurity
+          ? JSON.parse(legacySecurity)
+          : DEFAULT_CAMPAIGN_SECURITY_SETTINGS,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+const campaignsStore = createPersistedStore<PoliticianCampaign[]>(
+  "poliledger_v2_campaigns",
+  INITIAL_CAMPAIGNS,
+  (val) => Array.isArray(val) && val.length > 0
+);
+
+const workspacesStore = createPersistedStore<Record<string, CampaignWorkspaceData>>(
+  "poliledger_v2_workspaces",
+  INITIAL_WORKSPACES,
+  (val) => Boolean(val && typeof val === "object"),
+  resolveLegacyWorkspaces
+);
+
+const activeCampaignIdStore = createPersistedStore<string>(
+  "poliledger_v2_active_campaign_id",
+  INITIAL_CAMPAIGNS[0].id,
+  (val) => typeof val === "string" && val.length > 0
+);
+
+async function computeExpenseIntegrity(expense: MockExpense, version: 1 | 2): Promise<string> {
+  if (version === 2) {
+    return computeExpenseHashV2({
+      id: expense.id,
+      amount: expense.amount,
+      currency: expense.currency,
+      expenseDate: expense.expenseDate,
+      description: expense.description,
+      vendorName: expense.vendorName,
+      categoryId: expense.categoryId,
+      eventId: expense.eventId,
+      status: expense.status,
+      createdById: expense.createdById,
+      approvedBy: expense.approvedBy,
+      receiptName: expense.receiptName,
+      receiptHash: expense.receiptHash,
+    });
+  }
+  return computeExpenseHash({
+    id: expense.id,
+    amount: expense.amount,
+    currency: expense.currency,
+    expenseDate: expense.expenseDate,
+    vendorName: expense.vendorName,
+    categoryId: expense.categoryId,
+    status: expense.status,
+    createdById: expense.createdById,
+    approvedBy: expense.approvedBy,
+  });
+}
+
+async function sealExpenseV2(expense: MockExpense): Promise<MockExpense> {
+  const integrityHash = await computeExpenseIntegrity(expense, 2);
+  return { ...expense, integrityHash, integrityVersion: 2 };
 }
 
 /** Computes real expense + audit chain integrity and Merkle root for a workspace. */
@@ -333,17 +454,8 @@ async function evaluateWorkspaceIntegrity(
   const expenseHashes: string[] = [];
 
   for (const expense of ws.expenses) {
-    const expectedHash = await computeExpenseHash({
-      id: expense.id,
-      amount: expense.amount,
-      currency: expense.currency,
-      expenseDate: expense.expenseDate,
-      vendorName: expense.vendorName,
-      categoryId: expense.categoryId,
-      status: expense.status,
-      createdById: expense.createdById,
-      approvedBy: expense.approvedBy,
-    });
+    const version: 1 | 2 = expense.integrityVersion === 2 ? 2 : 1;
+    const expectedHash = await computeExpenseIntegrity(expense, version);
 
     expenseHashes.push(expectedHash);
 
@@ -415,57 +527,64 @@ async function evaluateWorkspaceIntegrity(
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
 export const AppProvider = ({ children }: { children: ReactNode }) => {
-  // Campaigns Registry
-  const [campaigns, setCampaigns] = useState<PoliticianCampaign[]>(() => {
-    if (typeof window !== "undefined") {
-      const saved = localStorage.getItem("poliledger_v2_campaigns");
-      if (saved) {
-        try {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-        } catch {}
-      }
-    }
-    return INITIAL_CAMPAIGNS;
-  });
+  // Campaigns, Active Campaign & Workspaces backed by hydration-safe external stores
+  const campaigns = useSyncExternalStore(
+    campaignsStore.subscribe,
+    campaignsStore.getSnapshot,
+    campaignsStore.getServerSnapshot
+  );
+  const storedActiveCampaignId = useSyncExternalStore(
+    activeCampaignIdStore.subscribe,
+    activeCampaignIdStore.getSnapshot,
+    activeCampaignIdStore.getServerSnapshot
+  );
+  const workspaces = useSyncExternalStore(
+    workspacesStore.subscribe,
+    workspacesStore.getSnapshot,
+    workspacesStore.getServerSnapshot
+  );
 
-  // Active Campaign ID (supports ?public=<slug> deep link)
-  const [activeCampaignId, setActiveCampaignId] = useState<string>(() => {
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      const publicSlug = params.get("public");
-      if (publicSlug) {
-        const savedCampsRaw = localStorage.getItem("poliledger_v2_campaigns");
-        const list: PoliticianCampaign[] = savedCampsRaw
-          ? (() => {
-              try {
-                return JSON.parse(savedCampsRaw);
-              } catch {
-                return INITIAL_CAMPAIGNS;
-              }
-            })()
-          : INITIAL_CAMPAIGNS;
-        const found = list.find((c) => c.slug === publicSlug);
-        if (found) return found.id;
-      }
-      const saved = localStorage.getItem("poliledger_v2_active_campaign_id");
-      if (saved) return saved;
-    }
-    return INITIAL_CAMPAIGNS[0].id;
-  });
+  const urlPublicSlug = useSyncExternalStore(
+    subscribeNoop,
+    () => new URLSearchParams(window.location.search).get("public") || null,
+    getServerNull
+  );
 
-  // Per-campaign isolated workspaces
-  const [workspaces, setWorkspaces] = useState<Record<string, CampaignWorkspaceData>>(
-    buildInitialWorkspaces
+  const [manualCampaignOverride, setManualCampaignOverride] = useState(false);
+  const [userSelectedTab, setUserSelectedTab] = useState<string | null>(null);
+
+  const setCampaigns = useCallback(
+    (updater: PoliticianCampaign[] | ((prev: PoliticianCampaign[]) => PoliticianCampaign[])) => {
+      campaignsStore.set(updater);
+    },
+    []
+  );
+  const setActiveCampaignId = useCallback((id: string) => {
+    setManualCampaignOverride(true);
+    activeCampaignIdStore.set(id);
+  }, []);
+  const setWorkspaces = useCallback(
+    (
+      updater:
+        | Record<string, CampaignWorkspaceData>
+        | ((prev: Record<string, CampaignWorkspaceData>) => Record<string, CampaignWorkspaceData>)
+    ) => {
+      workspacesStore.set(updater);
+    },
+    []
   );
 
   // Active user ID per campaign
   const [activeUserByCampaign, setActiveUserByCampaign] = useState<Record<string, string>>({});
 
-  // Resolve active campaign safely
+  // Resolve active campaign safely (honors ?public=<slug> deep link until switched)
   const activeCampaign = useMemo(() => {
-    return campaigns.find((c) => c.id === activeCampaignId) || campaigns[0];
-  }, [campaigns, activeCampaignId]);
+    if (urlPublicSlug && !manualCampaignOverride) {
+      const publicTarget = campaigns.find((c) => c.slug === urlPublicSlug);
+      if (publicTarget) return publicTarget;
+    }
+    return campaigns.find((c) => c.id === storedActiveCampaignId) || campaigns[0];
+  }, [campaigns, storedActiveCampaignId, urlPublicSlug, manualCampaignOverride]);
 
   const effectiveCampaignId = activeCampaign.id;
 
@@ -487,13 +606,10 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   const securitySettings = activeWorkspace.securitySettings;
 
   // Navigation & Currency
-  const [activeTab, setActiveTab] = useState<string>(() => {
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get("public")) return "transparency";
-    }
-    return "dashboard";
-  });
+  const activeTab = userSelectedTab ?? (urlPublicSlug ? "transparency" : "dashboard");
+  const setActiveTab = useCallback((tab: string) => {
+    setUserSelectedTab(tab);
+  }, []);
   const [selectedCurrency, setSelectedCurrency] = useState<string>("KES");
 
   // Session Protection & Lock (persisted via localStorage + useSyncExternalStore)
@@ -552,39 +668,53 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     return expenses.find((e) => e.id === requireChallengeModalId) || null;
   }, [requireChallengeModalId, expenses]);
 
-  // Initial workspace cryptographic sealing (only runs for legacy/unsealed bootstrap data)
+  const workspacesRef = useRef(workspaces);
+  const auditQueueRef = useRef<Record<string, Promise<void>>>({});
+  const auditHeadHashRef = useRef<Record<string, string>>({});
+
   useEffect(() => {
-    const needsSealing = Object.entries(workspaces).filter(([, ws]) => !ws.ledgerSealed);
+    workspacesRef.current = workspaces;
+  }, [workspaces]);
+
+  // Upgrade unsealed or valid v1 workspaces cleanly to v2 SHA-256 record seals
+  useEffect(() => {
+    const needsSealing = Object.entries(workspaces).filter(([, ws]) => {
+      if (!ws.ledgerSealed) return true;
+      return ws.expenses.some((exp) => exp.integrityVersion !== 2 && Boolean(exp.integrityHash));
+    });
     if (needsSealing.length === 0) return;
 
     let cancelled = false;
     (async () => {
       const updates: Record<string, CampaignWorkspaceData> = {};
       for (const [campId, ws] of needsSealing) {
-        const sealedExpenses = await Promise.all(
+        let changed = !ws.ledgerSealed;
+        const upgradedExpenses = await Promise.all(
           ws.expenses.map(async (exp) => {
-            if (exp.integrityHash) return exp;
-            const integrityHash = await computeExpenseHash({
-              id: exp.id,
-              amount: exp.amount,
-              currency: exp.currency,
-              expenseDate: exp.expenseDate,
-              vendorName: exp.vendorName,
-              categoryId: exp.categoryId,
-              status: exp.status,
-              createdById: exp.createdById,
-              approvedBy: exp.approvedBy,
-            });
-            return { ...exp, integrityHash };
+            if (!ws.ledgerSealed && !exp.integrityHash) {
+              changed = true;
+              return sealExpenseV2(exp);
+            }
+            if (exp.integrityVersion !== 2 && exp.integrityHash) {
+              const validV1 = (await computeExpenseIntegrity(exp, 1)) === exp.integrityHash;
+              // Only upgrade intact v1 records; leave tampered hashes flagged
+              if (validV1) {
+                changed = true;
+                return sealExpenseV2(exp);
+              }
+            }
+            return exp;
           })
         );
-        updates[campId] = {
-          ...ws,
-          expenses: sealedExpenses,
-          ledgerSealed: true,
-        };
+        if (changed) {
+          updates[campId] = {
+            ...ws,
+            expenses: upgradedExpenses,
+            ledgerSealed: true,
+          };
+        }
       }
-      if (!cancelled) {
+      if (!cancelled && Object.keys(updates).length > 0) {
         setWorkspaces((prev) => ({ ...prev, ...updates }));
       }
     })();
@@ -592,7 +722,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     return () => {
       cancelled = true;
     };
-  }, [workspaces]);
+  }, [workspaces, setWorkspaces]);
 
   // Synchronize .dark class on <html>
   useEffect(() => {
@@ -606,25 +736,6 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     document.documentElement.classList.toggle("dark", next);
     window.dispatchEvent(new Event("poliledger-theme-change"));
   }, [isDarkMode]);
-
-  // Persist campaigns & workspaces
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      localStorage.setItem("poliledger_v2_campaigns", JSON.stringify(campaigns));
-    }
-  }, [campaigns]);
-
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      localStorage.setItem("poliledger_v2_active_campaign_id", effectiveCampaignId);
-    }
-  }, [effectiveCampaignId]);
-
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      localStorage.setItem("poliledger_v2_workspaces", JSON.stringify(workspaces));
-    }
-  }, [workspaces]);
 
   // Inactivity auto-lock timer
   useEffect(() => {
@@ -675,12 +786,12 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         };
       });
     },
-    []
+    [setWorkspaces]
   );
 
-  // ─── AUDIT LOGGING HELPER ──────────────────────────────────────────
+  // ─── AUDIT LOGGING HELPER (SERIALIZED PER CAMPAIGN) ────────────────
   const logAuditEvent = useCallback(
-    async (
+    (
       action: string,
       entityId: string,
       entityName: string,
@@ -688,57 +799,65 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
       status: "VERIFIED" | "ALERT" | "REJECTED" | "LOGGED" = "LOGGED",
       overrideCampaignId?: string,
       overrideActor?: { id: string; name: string; role: Role | "SYSTEM" }
-    ) => {
+    ): Promise<void> => {
       const targetCampaignId = overrideCampaignId || effectiveCampaignId;
-      const targetWs = workspaces[targetCampaignId] || activeWorkspace;
-      const now = new Date().toISOString();
-      const id = `aud-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-      const previousHash = targetWs.auditLogs[0]?.hash || "GENESIS_POLILEDGER_ROOT";
       const actor = overrideActor || {
         id: currentUser.id,
         name: currentUser.name,
         role: currentUser.role,
       };
+      const constituency = activeCampaign.constituency;
 
-      const hash = await computeAuditEntryHash({
-        id,
-        timestamp: now,
-        actorId: actor.id,
-        action,
-        entityId,
-        details,
-        previousHash,
-      });
+      const prevQueue = auditQueueRef.current[targetCampaignId] || Promise.resolve();
+      const nextTask = prevQueue
+        .catch(() => {})
+        .then(async () => {
+          const targetWs = workspacesRef.current[targetCampaignId] || activeWorkspace;
+          const now = new Date().toISOString();
+          const id = `aud-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+          const previousHash =
+            auditHeadHashRef.current[targetCampaignId] ||
+            targetWs.auditLogs[0]?.hash ||
+            "GENESIS_POLILEDGER_ROOT";
 
-      const newEntry: AuditLogEntry = {
-        id,
-        timestamp: now,
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        action,
-        entityId,
-        entityName,
-        details,
-        ipAddress: `197.232.88.42 (${activeCampaign.constituency}, Verified)`,
-        hash,
-        previousHash,
-        status,
-      };
+          const hash = await computeAuditEntryHash({
+            id,
+            timestamp: now,
+            actorId: actor.id,
+            action,
+            entityId,
+            details,
+            previousHash,
+          });
 
-      updateWorkspace(targetCampaignId, (ws) => ({
-        ...ws,
-        auditLogs: [newEntry, ...ws.auditLogs],
-      }));
+          auditHeadHashRef.current[targetCampaignId] = hash;
+
+          const newEntry: AuditLogEntry = {
+            id,
+            timestamp: now,
+            actorId: actor.id,
+            actorName: actor.name,
+            actorRole: actor.role,
+            action,
+            entityId,
+            entityName,
+            details,
+            ipAddress: `197.232.88.42 (${constituency}, Verified)`,
+            hash,
+            previousHash,
+            status,
+          };
+
+          updateWorkspace(targetCampaignId, (ws) => ({
+            ...ws,
+            auditLogs: [newEntry, ...ws.auditLogs],
+          }));
+        });
+
+      auditQueueRef.current[targetCampaignId] = nextTask;
+      return nextTask;
     },
-    [
-      effectiveCampaignId,
-      workspaces,
-      activeWorkspace,
-      currentUser,
-      activeCampaign.constituency,
-      updateWorkspace,
-    ]
+    [effectiveCampaignId, activeWorkspace, currentUser, activeCampaign.constituency, updateWorkspace]
   );
 
   // ─── RBAC GUARD HELPER ─────────────────────────────────────────────
@@ -827,7 +946,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         );
       }
     },
-    [campaigns, workspaces, logAuditEvent]
+    [campaigns, workspaces, logAuditEvent, setActiveCampaignId]
   );
 
   const addCampaign = useCallback(
@@ -968,7 +1087,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
 
       return newCampaign;
     },
-    [campaigns]
+    [campaigns, setActiveCampaignId, setCampaigns, setWorkspaces]
   );
 
   const updateCampaign = useCallback(
@@ -995,7 +1114,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         campaignId
       );
     },
-    [currentUser.role, enforcePermission, logAuditEvent]
+    [currentUser.role, enforcePermission, logAuditEvent, setCampaigns]
   );
 
   const deleteCampaign = useCallback(
@@ -1023,7 +1142,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
       }
       return true;
     },
-    [campaigns, effectiveCampaignId, currentUser.role, enforcePermission]
+    [campaigns, effectiveCampaignId, currentUser.role, enforcePermission, setActiveCampaignId, setCampaigns, setWorkspaces]
   );
 
   const addTeamMember = useCallback(
@@ -1402,20 +1521,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     }
 
     const sealedExpenses = await Promise.all(
-      activeWorkspace.expenses.map(async (exp) => ({
-        ...exp,
-        integrityHash: await computeExpenseHash({
-          id: exp.id,
-          amount: exp.amount,
-          currency: exp.currency,
-          expenseDate: exp.expenseDate,
-          vendorName: exp.vendorName,
-          categoryId: exp.categoryId,
-          status: exp.status,
-          createdById: exp.createdById,
-          approvedBy: exp.approvedBy,
-        }),
-      }))
+      activeWorkspace.expenses.map((exp) => sealExpenseV2(exp))
     );
 
     const updatedWs: CampaignWorkspaceData = {
@@ -1448,23 +1554,14 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     currentUser,
     enforcePermission,
     logAuditEvent,
+    setWorkspaces,
   ]);
 
   // ─── EXPENSE MUTATIONS WITH RBAC, SHA-256 SEAL & 2FA GATING ────────
 
   const sealExpensePatch = useCallback(
     async (campaignId: string, expense: MockExpense) => {
-      const integrityHash = await computeExpenseHash({
-        id: expense.id,
-        amount: expense.amount,
-        currency: expense.currency,
-        expenseDate: expense.expenseDate,
-        vendorName: expense.vendorName,
-        categoryId: expense.categoryId,
-        status: expense.status,
-        createdById: expense.createdById,
-        approvedBy: expense.approvedBy,
-      });
+      const sealed = await sealExpenseV2(expense);
 
       setWorkspaces((prev) => {
         const ws = prev[campaignId];
@@ -1475,42 +1572,31 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
             ...ws,
             ledgerSealed: true,
             expenses: ws.expenses.map((exp) =>
-              exp.id === expense.id ? { ...exp, integrityHash } : exp
+              exp.id === expense.id ? sealed : exp
             ),
           },
         };
       });
     },
-    []
+    [setWorkspaces]
   );
 
   const finalizeApproveExpense = useCallback(
     async (target: MockExpense, mfaVerified: boolean) => {
       const approvedAt = new Date().toISOString();
-      const updatedExpense: MockExpense = {
+      const sealedExpense = await sealExpenseV2({
         ...target,
         status: "APPROVED" as ExpenseStatus,
         approvedBy: currentUser.name,
         approvedAt,
         rejectionReason: undefined,
-      };
-      const integrityHash = await computeExpenseHash({
-        id: updatedExpense.id,
-        amount: updatedExpense.amount,
-        currency: updatedExpense.currency,
-        expenseDate: updatedExpense.expenseDate,
-        vendorName: updatedExpense.vendorName,
-        categoryId: updatedExpense.categoryId,
-        status: updatedExpense.status,
-        createdById: updatedExpense.createdById,
-        approvedBy: updatedExpense.approvedBy,
       });
 
       updateWorkspace(effectiveCampaignId, (ws) => ({
         ...ws,
         ledgerSealed: true,
         expenses: ws.expenses.map((exp) =>
-          exp.id === target.id ? { ...updatedExpense, integrityHash } : exp
+          exp.id === target.id ? sealedExpense : exp
         ),
       }));
 
@@ -1539,7 +1625,7 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     const category = categories.find((c) => c.id === data.categoryId);
     const event = events.find((e) => e.id === data.eventId);
 
-    const newExpense: MockExpense = {
+    const newExpense: MockExpense = await sealExpenseV2({
       ...data,
       id: `exp-${Date.now()}`,
       categoryName: category?.name || "Miscellaneous",
@@ -1562,18 +1648,6 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
         currentUser.role === "POLITICIAN" && !securitySettings.separationOfDuties
           ? new Date().toISOString()
           : undefined,
-    };
-
-    newExpense.integrityHash = await computeExpenseHash({
-      id: newExpense.id,
-      amount: newExpense.amount,
-      currency: newExpense.currency,
-      expenseDate: newExpense.expenseDate,
-      vendorName: newExpense.vendorName,
-      categoryId: newExpense.categoryId,
-      status: newExpense.status,
-      createdById: newExpense.createdById,
-      approvedBy: newExpense.approvedBy,
     });
 
     updateWorkspace(effectiveCampaignId, (ws) => ({

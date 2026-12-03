@@ -35,6 +35,7 @@ export function formatDate(date: string | Date): string {
     year: "numeric",
     month: "short",
     day: "numeric",
+    timeZone: "UTC",
   }).format(new Date(date));
 }
 
@@ -122,6 +123,15 @@ export function getBudgetStatus(spent: number, limit: number, alertThreshold: nu
     isHealthy: percentage < alertThreshold,
     remaining: Math.max(0, limit - spent),
   };
+}
+
+// ─── CSV FORMULA INJECTION PROTECTION (CWE-1236) ─────────────────────
+
+export function escapeCsvCell(value: string | number | undefined | null): string {
+  const raw = value === undefined || value === null ? "" : String(value);
+  const needsFormulaGuard = /^[=+\-@\t\r]/.test(raw);
+  const safe = needsFormulaGuard ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 // ─── CLIPBOARD & DOWNLOAD HELPERS ────────────────────────────────────

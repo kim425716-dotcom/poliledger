@@ -217,18 +217,24 @@ export const BudgetManager = () => {
 
               {/* Inline Limit Editor */}
               {isEditing && (
-                <div className="flex items-center gap-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/50 dark:bg-blue-950/40 p-2">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSaveEdit(cat.id);
+                  }}
+                  className="flex items-center gap-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/50 dark:bg-blue-950/40 p-2"
+                >
                   <input
                     type="number"
                     min="1000"
                     step="5000"
+                    autoFocus
                     value={editLimitValue}
                     onChange={(e) => setEditLimitValue(e.target.value)}
                     className="w-full rounded border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs font-bold text-gray-900 dark:text-white"
                   />
                   <button
-                    type="button"
-                    onClick={() => handleSaveEdit(cat.id)}
+                    type="submit"
                     className="rounded bg-blue-600 p-1.5 text-white hover:bg-blue-700"
                     title="Save Limit"
                   >
@@ -242,7 +248,7 @@ export const BudgetManager = () => {
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
-                </div>
+                </form>
               )}
 
               {/* Progress */}
